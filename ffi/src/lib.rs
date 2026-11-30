@@ -232,6 +232,38 @@ pub unsafe extern "C" fn mosaic_writer_open(
     }
 }
 
+/// Enable row-group value spilling before the first write. The UTF-8 directory
+/// must support anonymous temporary files (Linux/Android). Returns 0 or -1.
+#[no_mangle]
+pub unsafe extern "C" fn mosaic_writer_enable_spill(
+    handle: *mut MosaicWriterHandle,
+    directory: *const c_char,
+    threshold_bytes: usize,
+) -> c_int {
+    if handle.is_null() || directory.is_null() {
+        set_error("null writer or spill directory".into());
+        return -1;
+    }
+    match panic::catch_unwind(AssertUnwindSafe(|| {
+        let directory = std::ffi::CStr::from_ptr(directory)
+            .to_str()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        (*handle)
+            .inner
+            .enable_spill(std::path::Path::new(directory), threshold_bytes)
+    })) {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            set_error(format!("enable spill failed: {e}"));
+            -1
+        }
+        Err(e) => {
+            set_error(panic_message(&e));
+            -1
+        }
+    }
+}
+
 /// Close the writer (flush all data and write footer).
 #[no_mangle]
 pub unsafe extern "C" fn mosaic_writer_close(handle: *mut MosaicWriterHandle) -> c_int {

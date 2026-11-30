@@ -127,7 +127,11 @@ enum WriterState {
     Closed,
 }
 
+#[path = "writer_spill.rs"]
+mod writer_spill;
+
 pub struct MosaicWriter<S: OutputFile> {
+    spill: Option<writer_spill::Spill>,
     out: S,
     schema: MosaicSchema,
     bucket_writers: Vec<Option<BucketWriter>>,
@@ -258,6 +262,7 @@ impl<S: OutputFile> MosaicWriter<S> {
         };
 
         Ok(MosaicWriter {
+            spill: None,
             out,
             schema,
             bucket_writers,
@@ -277,6 +282,31 @@ impl<S: OutputFile> MosaicWriter<S> {
             stats_collector,
             state: WriterState::Open,
         })
+    }
+
+    /// Enable anonymous file-backed buffering on Linux or Android before writing.
+    /// A batch that reaches the shared threshold for nonconstant column value
+    /// capacities is spilled. Select a writable tmpfs directory to use RAM as backing.
+    pub fn enable_spill(
+        &mut self,
+        directory: &std::path::Path,
+        threshold_bytes: usize,
+    ) -> io::Result<()> {
+        if self.state != WriterState::Open
+            || self.current_row_group_rows != 0
+            || !self.row_group_metas.is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "enable spill before writing the first row group",
+            ));
+        }
+        self.spill = Some(writer_spill::Spill::new(
+            directory,
+            threshold_bytes,
+            self.num_buckets,
+        )?);
+        Ok(())
     }
 
     pub fn schema(&self) -> &MosaicSchema {
@@ -331,6 +361,8 @@ impl<S: OutputFile> MosaicWriter<S> {
         let result = self.write_batch_mutating(batch);
         if result.is_ok() {
             self.state = WriterState::Open;
+        } else {
+            self.spill = None;
         }
         result
     }
@@ -401,6 +433,8 @@ impl<S: OutputFile> MosaicWriter<S> {
 
         if self.current_buffered_size >= self.row_group_max_size {
             self.flush_row_group()?;
+        } else if let Some(spill) = &mut self.spill {
+            spill.after_batch(&mut self.bucket_writers)?;
         }
         Ok(())
     }
@@ -429,6 +463,9 @@ impl<S: OutputFile> MosaicWriter<S> {
             return Ok(());
         }
 
+        if let Some(spill) = self.spill.as_mut().filter(|spill| spill.has_segments()) {
+            spill.write_segments(&mut self.bucket_writers)?;
+        }
         let mut bucket_offsets = vec![0u64; self.num_buckets];
         let mut bucket_layouts = vec![BucketLayout::Empty; self.num_buckets];
 
@@ -436,6 +473,11 @@ impl<S: OutputFile> MosaicWriter<S> {
         let mut actual_uncompressed_sizes = vec![0usize; self.num_buckets];
         for ai in 0..num_active {
             let b = self.active_buckets[ai];
+            let restored = if let Some(spill) = &mut self.spill {
+                spill.restore(b, self.bucket_writers[b].as_mut().unwrap())?
+            } else {
+                false
+            };
             let bw = self.bucket_writers[b].as_ref().unwrap();
             if bw.is_empty() {
                 continue;
@@ -455,6 +497,9 @@ impl<S: OutputFile> MosaicWriter<S> {
                 bucket_offsets[b] = offset;
                 bucket_layouts[b] = layout;
                 actual_uncompressed_sizes[b] = uncompressed_size;
+                if restored {
+                    self.bucket_writers[b].as_mut().unwrap().release_replayed();
+                }
                 continue;
             }
             let est_size = bw.estimated_raw_size();
@@ -505,6 +550,12 @@ impl<S: OutputFile> MosaicWriter<S> {
                 actual_uncompressed_sizes[b] = raw.len();
                 bucket_offsets[b] = self.out.pos() - comp_size as u64;
             }
+            if restored {
+                self.bucket_writers[b].as_mut().unwrap().release_replayed();
+            }
+        }
+        if let Some(spill) = &mut self.spill {
+            spill.reset()?;
         }
 
         let rg_uncompressed: u64 = actual_uncompressed_sizes.iter().map(|&s| s as u64).sum();
@@ -658,6 +709,7 @@ impl<S: OutputFile> MosaicWriter<S> {
         // retry cannot report success for a file whose footer or final flush was not completed.
         self.state = WriterState::Aborted;
         let result = self.close_inner();
+        self.spill = None;
         if result.is_ok() {
             self.state = WriterState::Closed;
         }
@@ -971,6 +1023,96 @@ mod tests {
         fn pos(&self) -> u64 {
             self.buf.len() as u64
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn spill_replays_nonconstant_values_in_order_and_resets_between_groups() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("sensor", DataType::Utf8, true),
+            Field::new("value", DataType::Float64, false),
+        ]));
+        for page_size_threshold in [1, usize::MAX] {
+            let make_writer = || {
+                MosaicWriter::new(
+                    MemOutputFile::new(),
+                    &schema,
+                    WriterOptions {
+                        num_buckets: 3,
+                        stats_columns: vec!["id".into()],
+                        page_size_threshold,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            let mut reference = make_writer();
+            let mut writer = make_writer();
+            writer
+                .enable_spill(std::path::Path::new("/dev/shm"), 1)
+                .unwrap();
+            for _ in 0..2 {
+                for batch_id in 0..5 {
+                    let ids = Int32Array::from_iter((0..1001).map(|i| match (batch_id, i % 4) {
+                        (_, 0) => None,
+                        (0, _) => Some(3),
+                        (4, 1) => Some(-1),
+                        _ => Some(i),
+                    }));
+                    let names =
+                        StringArray::from_iter((0..1001).map(|i| match (batch_id, i % 3) {
+                            (0, _) => None,
+                            (_, 0) => Some(""),
+                            (_, 1) => Some("longer value"),
+                            _ => Some("a"),
+                        }));
+                    let values = Float64Array::from_iter_values((0..1001).map(|i| (i % 17) as f64));
+                    let batch = RecordBatch::try_new(
+                        schema.clone(),
+                        vec![Arc::new(ids), Arc::new(names), Arc::new(values)],
+                    )
+                    .unwrap();
+                    writer.write_batch(&batch).unwrap();
+                    reference.write_batch(&batch).unwrap();
+                    assert!(writer.spill.as_ref().unwrap().has_segments());
+                }
+                writer.flush_row_group().unwrap();
+                reference.flush_row_group().unwrap();
+                assert!(!writer.spill.as_ref().unwrap().has_segments());
+            }
+            writer.close().unwrap();
+            reference.close().unwrap();
+            assert_eq!(writer.num_row_groups(), 2);
+            assert_eq!(writer.output().buf, reference.output().buf);
+            assert!(writer.spill.is_none());
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn spill_configuration_errors_leave_the_writer_usable() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let mut writer =
+            MosaicWriter::new(MemOutputFile::new(), &schema, WriterOptions::default()).unwrap();
+        let dir = std::path::Path::new("/dev/shm");
+        assert_eq!(
+            writer.enable_spill(dir, 0).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(writer
+            .enable_spill(std::path::Path::new("/dev/null"), 1)
+            .is_err());
+        writer.enable_spill(dir, usize::MAX).unwrap();
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2]))]).unwrap();
+        writer.write_batch(&batch).unwrap();
+        assert!(!writer.spill.as_ref().unwrap().has_segments());
+        assert_eq!(
+            writer.enable_spill(dir, 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        writer.close().unwrap();
     }
 
     #[derive(Default)]
