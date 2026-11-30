@@ -158,6 +158,10 @@ public:
         }
     }
 
+    void enable_spill(const std::string& directory, size_t threshold_bytes) {
+        check(mosaic_writer_enable_spill(handle_, directory.c_str(), threshold_bytes));
+    }
+
     void write(void* ffi_array, void* ffi_schema) {
         check(mosaic_writer_write_batch(
             handle_,

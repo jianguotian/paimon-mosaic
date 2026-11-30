@@ -66,7 +66,7 @@ static mosaic::InputFile make_input(const MemBuffer& buf) {
 static std::vector<uint8_t> write_and_get(
     const std::shared_ptr<arrow::Schema>& schema,
     const std::shared_ptr<arrow::RecordBatch>& batch,
-    mosaic::WriterOptions opts = {})
+    mosaic::WriterOptions opts = {}, size_t spill_threshold = 0)
 {
     MemBuffer buf;
 
@@ -75,6 +75,7 @@ static std::vector<uint8_t> write_and_get(
     assert(st.ok());
 
     mosaic::Writer writer(make_output(buf), &c_schema, opts);
+    if (spill_threshold) writer.enable_spill("/dev/shm", spill_threshold);
 
     struct ArrowArray c_array;
     struct ArrowSchema c_batch_schema;
@@ -123,6 +124,9 @@ static void test_basic_roundtrip() {
     mosaic::WriterOptions opts;
     opts.num_buckets = 2;
     auto data_vec = write_and_get(schema, batch, opts);
+#if defined(__linux__) && !defined(__ANDROID__)
+    ASSERT_TRUE(write_and_get(schema, batch, opts, 1) == data_vec);
+#endif
     ASSERT_TRUE(data_vec.size() > 32);
 
     MemBuffer buf;

@@ -118,6 +118,50 @@ impl IntegerBuffer {
         }
     }
 
+    pub(crate) fn spill_capacity(&self) -> usize {
+        self.blocks.iter().map(|block| block.bytes.capacity()).sum()
+    }
+
+    pub(crate) fn spill_write(&mut self, out: &mut impl Write) -> io::Result<u64> {
+        out.write_all(&(self.blocks.len() as u64).to_le_bytes())?;
+        let mut size = 8;
+        for block in std::mem::take(&mut self.blocks) {
+            out.write_all(&[block.width as u8])?;
+            out.write_all(&(block.bytes.len() as u32).to_le_bytes())?;
+            out.write_all(&block.bytes)?;
+            size += 5 + block.bytes.len() as u64;
+        }
+        self.len = 0;
+        Ok(size)
+    }
+
+    pub(crate) fn spill_read(&mut self, count: u64, input: &mut impl io::Read) -> io::Result<()> {
+        for _ in 0..count {
+            let mut width_byte = [0; 1];
+            let mut length_bytes = [0; 4];
+            input.read_exact(&mut width_byte)?;
+            input.read_exact(&mut length_bytes)?;
+            let width = width_byte[0] as usize;
+            let len = u32::from_le_bytes(length_bytes) as usize;
+            if !matches!(width, 1 | 2 | 4 | 8)
+                || width > self.logical_width
+                || len > BLOCK_VALUES * width
+                || len == 0
+                || !len.is_multiple_of(width)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid integer spill block",
+                ));
+            }
+            let mut bytes = vec![0; len];
+            input.read_exact(&mut bytes)?;
+            self.len += len / width;
+            self.blocks.push(Block { bytes, width });
+        }
+        Ok(())
+    }
+
     pub(crate) fn keys(&self) -> impl Iterator<Item = u64> + '_ {
         self.blocks
             .iter()

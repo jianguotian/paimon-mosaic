@@ -126,6 +126,75 @@ impl BucketWriter {
         }
     }
 
+    pub(crate) fn spill_capacity(&self) -> usize {
+        (0..self.total_columns)
+            .filter(|&i| !self.const_tracking[i])
+            .map(|i| {
+                self.integer_buffers[i]
+                    .as_ref()
+                    .map_or_else(|| self.value_buffers[i].capacity(), |b| b.spill_capacity())
+            })
+            .sum()
+    }
+
+    pub(crate) fn spill_write(&mut self, out: &mut impl Write) -> io::Result<u64> {
+        let mut size = 0;
+        for i in 0..self.total_columns {
+            if self.const_tracking[i] {
+                // Append-time constant detection can still consult the first value.
+                out.write_all(&0u64.to_le_bytes())?;
+                size += 8;
+            } else if let Some(buffer) = &mut self.integer_buffers[i] {
+                size += buffer.spill_write(out)?;
+            } else {
+                let bytes = std::mem::take(&mut self.value_buffers[i]);
+                out.write_all(&(bytes.len() as u64).to_le_bytes())?;
+                out.write_all(&bytes)?;
+                size += 8 + bytes.len() as u64;
+            }
+        }
+        Ok(size)
+    }
+
+    pub(crate) fn spill_read(&mut self, input: &mut io::Take<impl io::Read>) -> io::Result<()> {
+        for i in 0..self.total_columns {
+            let mut header = [0; 8];
+            io::Read::read_exact(input, &mut header)?;
+            let count = u64::from_le_bytes(header);
+            if count == 0 {
+                continue;
+            }
+            if let Some(buffer) = &mut self.integer_buffers[i] {
+                buffer.spill_read(count, input)?;
+            } else {
+                let buf = &mut self.value_buffers[i];
+                let start = buf.len();
+                let new_len = usize::try_from(count)
+                    .ok()
+                    .filter(|_| count <= input.limit())
+                    .and_then(|len| start.checked_add(len))
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid spill value length")
+                    })?;
+                buf.resize(new_len, 0);
+                io::Read::read_exact(input, &mut buf[start..])?;
+            }
+        }
+        Ok(())
+    }
+
+    // Restored segments are only used by the encoder and never appended to again.
+    pub(crate) fn release_replayed(&mut self) {
+        for i in 0..self.total_columns {
+            if !self.const_tracking[i] {
+                self.value_buffers[i] = Vec::new();
+                if let Some(buffer) = &mut self.integer_buffers[i] {
+                    buffer.clear();
+                }
+            }
+        }
+    }
+
     pub fn num_primary(&self) -> usize {
         self.num_primary
     }
