@@ -17,6 +17,8 @@
 
 use std::io::{self, Write};
 
+use crate::buffer_capacity::reserve_for_append;
+
 // A late outlier may widen this block, never the entire buffered column.
 const BLOCK_VALUES: usize = 4096;
 const OUTPUT_BYTES: usize = 16 * 1024;
@@ -55,7 +57,8 @@ impl IntegerBuffer {
     pub(crate) fn extend_from_slice<T: Copy + Into<i64>>(&mut self, mut values: &[T]) {
         let mask = u64::MAX >> (64 - self.logical_width * 8);
         while !values.is_empty() {
-            let count = values.len().min(BLOCK_VALUES - self.len % BLOCK_VALUES);
+            let old_count = self.len % BLOCK_VALUES;
+            let count = values.len().min(BLOCK_VALUES - old_count);
             let input = &values[..count];
             // A block-sized range check is vectorizable, unlike a width branch
             // on every value in the copy loop. Negative keys require full width.
@@ -69,16 +72,20 @@ impl IntegerBuffer {
             } else {
                 8
             };
-            if self.len.is_multiple_of(BLOCK_VALUES) {
+            if old_count == 0 {
                 self.blocks.push(Block {
                     bytes: Vec::new(),
                     width,
                 });
             }
             let block = self.blocks.last_mut().unwrap();
+            let new_width = width.max(block.width);
+            let additional = (old_count + count) * new_width - block.bytes.len();
+            // Reserve for promotion and append together; a block never needs
+            // capacity beyond its maximum value count at the resulting width.
+            reserve_for_append(&mut block.bytes, additional, BLOCK_VALUES * new_width);
             if width > block.width {
                 let old_width = block.width;
-                let old_count = block.bytes.len() / old_width;
                 block.bytes.resize(old_count * width, 0);
                 for i in (0..old_count).rev() {
                     let key = read_key(&block.bytes[i * old_width..(i + 1) * old_width]);
@@ -197,6 +204,38 @@ fn widen<const SRC: usize, const DST: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_growth_and_late_promotion_stay_within_block_capacity() {
+        let mut buffer = IntegerBuffer::new(8);
+        let mut expected = Vec::new();
+        for batch in 0..20 {
+            let values: Vec<i64> = (0..150).map(|i| ((batch * 150 + i) % 128) as i64).collect();
+            buffer.extend_from_slice(&values);
+            expected.extend(values);
+        }
+        assert!(buffer.blocks[0].bytes.capacity() <= BLOCK_VALUES);
+        buffer.extend_from_slice(&[i64::MAX]);
+        expected.push(i64::MAX);
+        buffer.extend_from_slice(&vec![255; 1200]);
+        expected.extend(vec![255; 1200]);
+        assert_eq!(
+            buffer.keys().collect::<Vec<_>>(),
+            expected.iter().map(|v| *v as u64).collect::<Vec<_>>()
+        );
+        for block in &buffer.blocks {
+            assert!(block.bytes.capacity() <= BLOCK_VALUES * block.width);
+        }
+        let mut bytes = Vec::new();
+        buffer.write_to(&mut bytes).unwrap();
+        assert_eq!(
+            bytes,
+            expected
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn unsigned_ranges_negative_values_and_late_outliers() {

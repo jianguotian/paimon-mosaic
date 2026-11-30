@@ -18,6 +18,7 @@
 pub mod bpe;
 pub mod bucket_reader;
 pub mod bucket_writer;
+mod buffer_capacity;
 mod integer_buffer;
 pub mod reader;
 pub mod schema;

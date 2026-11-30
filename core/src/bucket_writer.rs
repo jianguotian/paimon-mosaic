@@ -23,6 +23,7 @@ use arrow_array::*;
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field};
 
+use crate::buffer_capacity::reserve_for_append;
 use crate::integer_buffer::IntegerBuffer;
 use crate::spec::*;
 use crate::types;
@@ -313,8 +314,17 @@ impl BucketWriter {
     ) -> io::Result<usize> {
         let num_new_rows = array.len();
         let needed_bytes = (start_row + num_new_rows).div_ceil(8);
-        if self.null_bitmaps[col].len() < needed_bytes {
-            self.null_bitmaps[col].resize(needed_bytes.next_power_of_two(), 0);
+        let bitmap = &mut self.null_bitmaps[col];
+        if bitmap.len() < needed_bytes {
+            // Small bitmaps across a wide schema can waste more space than the values.
+            // Use 64-byte steps up to 512 bytes, then double to bound reallocations.
+            let target_bytes = if needed_bytes <= 512 {
+                needed_bytes.next_multiple_of(64)
+            } else {
+                needed_bytes.next_power_of_two()
+            };
+            bitmap.reserve_exact(target_bytes - bitmap.len());
+            bitmap.resize(target_bytes, 0);
         }
 
         let typed = downcast_array(array, dt)?;
@@ -335,6 +345,15 @@ impl BucketWriter {
                 TypedArrayRef::Int64(a) => self.append_integer_column(col, a, start_row),
                 _ => unreachable!("integer buffer requires an integer array"),
             };
+        }
+
+        let width = self.fixed_widths[col];
+        if width > 0 {
+            reserve_for_append(
+                &mut self.value_buffers[col],
+                (num_new_rows - null_count) * width as usize,
+                usize::MAX,
+            );
         }
 
         if null_count == 0 {
@@ -447,91 +466,78 @@ impl BucketWriter {
 
         match typed {
             TypedArrayRef::Boolean(a) => {
-                buf.reserve(num_rows);
                 for i in 0..num_rows {
                     buf.push(if a.value(i) { 1 } else { 0 });
                 }
             }
             TypedArrayRef::Int8(a) => {
                 let vals = a.values();
-                buf.reserve(num_rows);
                 for &v in vals.iter() {
                     buf.push(v as u8);
                 }
             }
             TypedArrayRef::Int16(a) => {
                 let vals = a.values();
-                buf.reserve(num_rows * 2);
                 for &v in vals.iter() {
                     buf.extend_from_slice(&v.to_be_bytes());
                 }
             }
             TypedArrayRef::Int32(a) => {
                 let vals = a.values();
-                buf.reserve(num_rows * 4);
                 for &v in vals.iter() {
                     buf.extend_from_slice(&v.to_be_bytes());
                 }
             }
             TypedArrayRef::Int64(a) => {
                 let vals = a.values();
-                buf.reserve(num_rows * 8);
                 for &v in vals.iter() {
                     buf.extend_from_slice(&v.to_be_bytes());
                 }
             }
             TypedArrayRef::Float32(a) => {
                 let vals = a.values();
-                buf.reserve(num_rows * 4);
                 for &v in vals.iter() {
                     buf.extend_from_slice(&v.to_bits().to_be_bytes());
                 }
             }
             TypedArrayRef::Float64(a) => {
                 let vals = a.values();
-                buf.reserve(num_rows * 8);
                 for &v in vals.iter() {
                     buf.extend_from_slice(&v.to_bits().to_be_bytes());
                 }
             }
             TypedArrayRef::Date32(a) => {
                 let vals = a.values();
-                buf.reserve(num_rows * 4);
                 for &v in vals.iter() {
                     buf.extend_from_slice(&v.to_be_bytes());
                 }
             }
             TypedArrayRef::Time32(a) => {
                 let vals = a.values();
-                buf.reserve(num_rows * 4);
                 for &v in vals.iter() {
                     buf.extend_from_slice(&v.to_be_bytes());
                 }
             }
             TypedArrayRef::Decimal128Compact(a) => {
                 let vals = a.values();
-                buf.reserve(num_rows * 8);
                 for &v in vals.iter() {
                     buf.extend_from_slice(&(v as i64).to_be_bytes());
                 }
             }
             TypedArrayRef::TimestampMillis(a) => {
                 let vals = a.values();
-                buf.reserve(num_rows * 8);
                 for &v in vals.iter() {
                     buf.extend_from_slice(&v.to_be_bytes());
                 }
             }
             TypedArrayRef::TimestampMicros(a) => {
                 let vals = a.values();
-                buf.reserve(num_rows * 8);
                 for &v in vals.iter() {
                     buf.extend_from_slice(&v.to_be_bytes());
                 }
             }
             TypedArrayRef::TimestampNanos(a) => {
                 let vals = a.values();
-                buf.reserve(num_rows * 12);
                 for &v in vals.iter() {
                     write_timestamp_nanos_value(buf, v);
                 }
@@ -539,7 +545,6 @@ impl BucketWriter {
             TypedArrayRef::LegacyTimestampNanos { millis, nanos } => {
                 let m_vals = millis.values();
                 let n_vals = nanos.values();
-                buf.reserve(num_rows * 12);
                 for i in 0..num_rows {
                     write_legacy_timestamp_nanos_value(buf, m_vals[i], n_vals[i])?;
                 }
@@ -584,7 +589,6 @@ impl BucketWriter {
         append_null_bitmap(&mut self.null_bitmaps[col], start_row, nulls);
 
         let valid_count = num_rows - nulls.null_count();
-        self.value_buffers[col].reserve(valid_count * 8);
         let values = array.values();
         let mut track_encoding = self.const_tracking[col];
 
@@ -1980,6 +1984,64 @@ mod tests {
         let data = writer.finish();
         let h = header_size(&data);
         assert_eq!(data[h] & 0x03, ENCODING_CONST);
+    }
+
+    #[test]
+    fn null_bitmap_growth_preserves_bits_across_batches() {
+        let types = [&DataType::Int16];
+        let mut writer = BucketWriter::new(&types, 32768, 255);
+        let mut start = 0;
+        for (end, bytes) in [
+            (1024, 128),
+            (1025, 192),
+            (2048, 256),
+            (2049, 320),
+            (4096, 512),
+            (4097, 1024),
+        ] {
+            let values = Int16Array::from_iter((start..end).map(|i| (i % 17 != 0).then_some(1)));
+            writer.write_columns(&[&values], &types).unwrap();
+            let bitmap = &writer.null_bitmaps[0];
+            assert_eq!(bitmap.len(), bytes);
+            assert_eq!(bitmap.capacity(), bytes);
+            for row in 0..end {
+                assert_eq!(bitmap[row / 8] & (1 << (row % 8)) != 0, row % 17 == 0);
+            }
+            start = end;
+        }
+        writer.reset();
+        assert!(writer.null_bitmaps[0].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn fixed_width_batch_growth_preserves_encoding_with_and_without_nulls() {
+        for nullable in [false, true] {
+            let values: Vec<Option<f64>> = (0..3000)
+                .map(|i| {
+                    if nullable && i % 4 != 0 {
+                        None
+                    } else {
+                        Some(i as f64 + 0.25)
+                    }
+                })
+                .collect();
+            let array = Float64Array::from(values);
+            let types = [&DataType::Float64];
+            let mut batches = BucketWriter::new(&types, 32768, 255);
+            let mut single = BucketWriter::new(&types, 32768, 255);
+            single.write_columns(&[&array], &types).unwrap();
+            for start in (0..array.len()).step_by(150) {
+                batches
+                    .write_columns(&[&array.slice(start, 150)], &types)
+                    .unwrap();
+            }
+            assert_eq!(batches.finish(), single.finish());
+            let used = batches.value_buffers[0].len();
+            assert!(batches.value_buffers[0].capacity() <= used * 3 / 2);
+            batches.reset();
+            batches.write_columns(&[&array], &types).unwrap();
+            assert_eq!(batches.finish(), single.finish());
+        }
     }
 
     #[test]
